@@ -1,0 +1,4 @@
+# One product per line: an EAN (12 to 14 digits) or an idealo product ID (the number at the end of an
+# idealo offers page address). Up to 5 are checked. "ean:" or "id:" in front settles any doubt.
+# 5505557 is a public idealo.de product that answers without a key, for a first try. Replace it with your own.
+id:5505557

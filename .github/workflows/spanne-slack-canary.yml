@@ -1,0 +1,40 @@
+# Once a day, checks up to 5 products on idealo through Spanne and posts to Slack when you're undercut or the
+# cheapest offer moves. Copy this file and canary.mjs and products.txt into your repository.
+#
+# Repository secrets: SPANNE_API_KEY, SLACK_WEBHOOK_URL. Repository variables (optional): SPANNE_OWN_SHOP_ID,
+# SPANNE_COUNTRY (de, at, fr, it, es or uk; default de).
+name: Spanne Slack canary
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  canary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Restore the last run's prices
+        uses: actions/cache/restore@v4
+        with:
+          path: .spanne-canary.json
+          key: spanne-canary-${{ github.run_id }}
+          restore-keys: spanne-canary-
+      - name: Check idealo
+        run: node canary.mjs
+        env:
+          SPANNE_API_KEY: ${{ secrets.SPANNE_API_KEY }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SPANNE_OWN_SHOP_ID: ${{ vars.SPANNE_OWN_SHOP_ID }}
+          SPANNE_COUNTRY: ${{ vars.SPANNE_COUNTRY || 'de' }}
+      - name: Keep today's prices for tomorrow
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .spanne-canary.json
+          key: spanne-canary-${{ github.run_id }}
