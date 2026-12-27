@@ -11,21 +11,54 @@
 import { readFile, writeFile } from 'node:fs/promises';
 
 const API = (process.env.SPANNE_API_URL ?? 'https://api.spanne.dev').replace(/\/$/, '');
-const KEY = process.env.SPANNE_API_KEY ?? '';
-const COUNTRY = process.env.SPANNE_COUNTRY ?? 'de';
-const OWN = process.env.SPANNE_OWN_SHOP_ID ?? '';
-const SLACK = process.env.SLACK_WEBHOOK_URL ?? '';
+const KEY = (process.env.SPANNE_API_KEY ?? '').trim();
+const COUNTRY = (process.env.SPANNE_COUNTRY ?? 'de').trim().toLowerCase() || 'de';
+const OWN = (process.env.SPANNE_OWN_SHOP_ID ?? '').trim();
+const SLACK = (process.env.SLACK_WEBHOOK_URL ?? '').trim();
 const STATE = process.env.SPANNE_STATE_FILE ?? '.spanne-canary.json';
 const MAX = 5;
 
-const money = (cents, cur) => (cents == null ? '?' : `${(cents / 100).toFixed(2)} ${cur === 'GBP' ? 'GBP' : 'EUR'}`);
+const known = (cents) => Number.isSafeInteger(cents) && cents > 0;
+const money = (cents, cur) => (Number.isSafeInteger(cents) && cents >= 0 ? `${(cents / 100).toFixed(2)} ${cur === 'GBP' ? 'GBP' : 'EUR'}` : '?');
 
-/** "ean:..." or "id:...", or bare digits: 12 to 14 digits is an EAN, anything shorter an idealo product ID. */
+async function readState(file) {
+  let raw;
+  try {
+    raw = await readFile(file, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return {};
+    throw err;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      console.warn(`Ignoring invalid state in ${file}; starting fresh.`);
+      return {};
+    }
+    const clean = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (known(v)) clean[k] = v;
+    }
+    return clean;
+  } catch {
+    console.warn(`Ignoring unreadable JSON state in ${file}; starting fresh.`);
+    return {};
+  }
+}
+
+/** "ean:..." or "id:...", or bare digits: 12 to 14 digits is an EAN, anything shorter an idealo product ID (use "ean:" for EAN-8). */
 function parseLine(line) {
   const s = line.replace(/#.*/, '').trim();
   if (!s) return null;
   const m = /^(ean|id):\s*(\d+)$/i.exec(s);
-  if (m) return { kind: m[1].toLowerCase(), value: m[2] };
+  if (m) {
+    const kind = m[1].toLowerCase();
+    const value = m[2];
+    if (kind === 'ean' && (value.length < 8 || value.length > 14)) {
+      throw new Error(`EAN must be 8 to 14 digits: "${s}"`);
+    }
+    return { kind, value };
+  }
   if (/^\d{12,14}$/.test(s)) return { kind: 'ean', value: s };
   if (/^\d{1,11}$/.test(s)) return { kind: 'id', value: s };
   throw new Error(`Not an EAN or idealo product ID: "${s}"`);
@@ -37,13 +70,16 @@ async function offers(p) {
   const res = await fetch(`${API}${path}?${q}`, { headers: KEY ? { authorization: `Bearer ${KEY}` } : {}, signal: AbortSignal.timeout(90_000) });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`${p.kind} ${p.value}: HTTP ${res.status} ${body?.error?.message ?? body?.message ?? ''}`.trim());
+  if (!body?.product || typeof body.product !== 'object') {
+    throw new Error(`${p.kind} ${p.value}: unexpected response from Spanne API`);
+  }
   return body.product;
 }
 
 const products = (await readFile(process.env.SPANNE_PRODUCTS ?? 'products.txt', 'utf8')).split(/\r?\n/).map(parseLine).filter(Boolean);
 if (!products.length) throw new Error('The products file lists no products.');
 if (products.length > MAX) console.warn(`Only the first ${MAX} products are checked.`);
-const last = JSON.parse(await readFile(STATE, 'utf8').catch(() => '{}'));
+const last = await readState(STATE);
 const next = {};
 const lines = [];
 let errors = 0;
@@ -52,17 +88,69 @@ for (const p of products.slice(0, MAX)) {
   const key = `${COUNTRY}:${p.kind}:${p.value}`;
   let pr;
   try { pr = await offers(p); } catch (err) { errors++; lines.push(`:warning: ${err.message}`); continue; }
-  const top = pr.competitors?.[0];
-  const name = `*${pr.title ?? p.value}*`;
-  if (!top) { lines.push(`${name}: no competing offers on idealo right now.`); continue; }
-  next[key] = top.totalCents;
-  const cheapest = `${top.seller} at ${money(top.totalCents, pr.currency)} with shipping`;
-  if (OWN) {
-    if (pr.own?.rank == null) lines.push(`${name}: your shop isn't listed. Cheapest: ${cheapest}.`);
-    else if (pr.own.rank > 1) lines.push(`${name}: you're #${pr.own.rank} at ${money(pr.own.totalCents, pr.currency)}, ${money(pr.own.totalCents - top.totalCents, pr.currency)} above ${cheapest}.`);
+  const label = typeof pr.title === 'string' && pr.title.trim() ? pr.title.trim() : p.value;
+  const name = `*${label}*`;
+  const status = typeof pr.status === 'string' ? pr.status : 'ok';
+  if (status === 'no_offers') {
+    lines.push(`${name}: no offers on idealo right now.`);
+    continue;
   }
+  if (status !== 'ok' && status !== 'own_offer_missing') {
+    lines.push(`${name}: price check unavailable (${status.replace(/_/g, ' ')}).`);
+    continue;
+  }
+
+  const comps = Array.isArray(pr.competitors) ? pr.competitors : [];
+  const knownComps = comps.filter((c) => known(c?.totalCents));
+  const top = knownComps.length
+    ? knownComps.reduce((best, c) => (c.totalCents < best.totalCents ? c : best))
+    : comps[0];
+
+  const rank = Number.isSafeInteger(pr.own?.rank) && pr.own.rank > 0 ? pr.own.rank : null;
+  const ownTotal = known(pr.own?.totalCents) ? pr.own.totalCents : null;
+  const ownPrice = known(pr.own?.priceCents) ? pr.own.priceCents : null;
+
+  if (!top) {
+    if (OWN && status === 'ok' && (rank === 1 || ownTotal != null)) continue;
+    lines.push(`${name}: no competing offers on idealo right now.`);
+    continue;
+  }
+
+  const topSeller = top.seller ?? top.shopName ?? '?';
+  const topKnown = known(top.totalCents);
+  if (topKnown) next[key] = top.totalCents;
+  const cheapest = topKnown
+    ? `${topSeller} at ${money(top.totalCents, pr.currency)} with shipping`
+    : `${topSeller} (shipping unknown${known(top.priceCents) ? `, item ${money(top.priceCents, pr.currency)}` : ''})`;
+
+  if (OWN) {
+    if (status === 'own_offer_missing' || (ownTotal == null && ownPrice == null && rank == null)) {
+      const missing = pr.listRead === 'capped'
+        ? "your shop isn't in the cheapest 800 offers."
+        : "your shop isn't listed.";
+      lines.push(`${name}: ${missing} Cheapest: ${cheapest}.`);
+    } else if (ownTotal == null) {
+      const itemPart = ownPrice != null ? ` (item ${money(ownPrice, pr.currency)})` : '';
+      lines.push(`${name}: your shop's shipping is unknown${itemPart}, so delivered-total rank isn't available. Cheapest: ${cheapest}.`);
+    } else if (!topKnown) {
+      if (rank != null && rank > 1) {
+        lines.push(`${name}: you're #${rank} at ${money(ownTotal, pr.currency)}; cheapest competitor: ${cheapest}.`);
+      }
+    } else {
+      const diff = ownTotal - top.totalCents;
+      const at = rank != null ? `you're #${rank} at ${money(ownTotal, pr.currency)}` : `your delivered total is ${money(ownTotal, pr.currency)}`;
+      if (diff > 0) {
+        lines.push(`${name}: ${at}, ${money(diff, pr.currency)} above ${cheapest}.`);
+      } else if (diff === 0 && rank !== 1) {
+        lines.push(`${name}: ${at}, tied on delivered total with ${cheapest}.`);
+      } else if (diff < 0 && rank != null && rank > 1) {
+        lines.push(`${name}: ${at} (cheapest competitor: ${cheapest}).`);
+      }
+    }
+  }
+
   const before = last[key];
-  if (before != null && before !== top.totalCents) {
+  if (topKnown && known(before) && before !== top.totalCents) {
     lines.push(`${name}: cheapest moved from ${money(before, pr.currency)} to ${money(top.totalCents, pr.currency)} (${cheapest}).`);
   }
 }
